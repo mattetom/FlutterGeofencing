@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.2 (unreleased)
+
+- Fix (iOS): the app asks iOS for background time (`beginBackgroundTask`) from
+  the region crossing until the Dart callback completes. Without it iOS could
+  suspend the app in the middle of the callback, which then resumed only at
+  the next wake-up, minutes or hours later (about 2% of iOS events in
+  production, Nov-Dec 2026).
+
 ## 2.1.1
 
 - Fix (Android): `ForegroundServiceDidNotStartInTimeException` crash with

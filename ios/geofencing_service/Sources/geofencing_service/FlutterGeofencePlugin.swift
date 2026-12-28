@@ -2,6 +2,34 @@ import CoreLocation
 import Flutter
 import UIKit
 
+/// Keeps the process running while one geofence event is being handled.
+///
+/// iOS wakes the app for a region crossing and suspends it a few seconds
+/// later, even in the middle of the Dart callback: the callback then resumes
+/// only at the next wake-up, possibly hours later. Holding a background task
+/// asks for more time (usually about 30 s in total, not guaranteed).
+/// Main thread only. `end()` can be called more than once.
+private final class EventBackgroundTask {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    init() {
+        identifier = UIApplication.shared.beginBackgroundTask(
+            withName: "geofencing_service.event"
+        ) { [weak self] in
+            // Time is up: a task left open here makes iOS kill the app.
+            NSLog("flutter_geofence_plugin: background time expired")
+            self?.end()
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        let ending = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(ending)
+    }
+}
+
 /// Entry point iOS del plugin: region monitoring di Core Location con
 /// callback Dart eseguito in un engine headless dedicato.
 ///
@@ -32,7 +60,7 @@ public class FlutterGeofencePlugin: NSObject, FlutterPlugin, CLLocationManagerDe
     private var headlessEngine: FlutterEngine?
     private var backgroundChannel: FlutterMethodChannel?
     private var isolateReady = false
-    private var pendingEvents: [[String: Any]] = []
+    private var pendingEvents: [(payload: [String: Any], task: EventBackgroundTask)] = []
     /// Regioni appena registrate per cui fare il check iniziale dello stato
     /// (equivalente degli INITIAL_TRIGGER di Android): id → bitmask degli
     /// initial trigger richiesti (1 = enter se già dentro, 2 = exit se fuori).
@@ -313,16 +341,35 @@ public class FlutterGeofencePlugin: NSObject, FlutterPlugin, CLLocationManagerDe
             payload["accuracy"] = accuracy
         }
 
+        // Taken before the headless engine starts, so a cold start is covered.
+        let task = EventBackgroundTask()
         if isolateReady {
-            backgroundChannel?.invokeMethod("onGeofenceEvent", arguments: payload)
+            deliver(payload, task: task)
         } else {
             if pendingEvents.count >= 32 {
                 NSLog("flutter_geofence_plugin: pending queue full, dropping oldest")
-                pendingEvents.removeFirst()
+                pendingEvents.removeFirst().task.end()
             }
-            pendingEvents.append(payload)
+            pendingEvents.append((payload: payload, task: task))
             startHeadlessEngineIfNeeded()
         }
+    }
+
+    /// Hands the event to Dart and holds the background task until the Dart
+    /// callback has completed (or thrown).
+    private func deliver(_ payload: [String: Any], task: EventBackgroundTask) {
+        guard let channel = backgroundChannel else {
+            task.end()
+            return
+        }
+        channel.invokeMethod("onGeofenceEvent", arguments: payload) { _ in
+            task.end()
+        }
+    }
+
+    private func dropPendingEvents() {
+        pendingEvents.forEach { $0.task.end() }
+        pendingEvents.removeAll()
     }
 
     // ------------------------------------------------------------------
@@ -339,7 +386,7 @@ public class FlutterGeofencePlugin: NSObject, FlutterPlugin, CLLocationManagerDe
               let info = FlutterCallbackCache.lookupCallbackInformation(dispatcherHandle)
         else {
             NSLog("flutter_geofence_plugin: invalid dispatcher handle, dropping events")
-            pendingEvents.removeAll()
+            dropPendingEvents()
             return
         }
 
@@ -368,8 +415,8 @@ public class FlutterGeofencePlugin: NSObject, FlutterPlugin, CLLocationManagerDe
                 result(nil)
                 let queued = self.pendingEvents
                 self.pendingEvents.removeAll()
-                for payload in queued {
-                    self.backgroundChannel?.invokeMethod("onGeofenceEvent", arguments: payload)
+                for event in queued {
+                    self.deliver(event.payload, task: event.task)
                 }
             case "promoteToForeground", "demoteToBackground":
                 // Solo Android: su iOS la finestra di background è gestita
@@ -401,7 +448,7 @@ public class FlutterGeofencePlugin: NSObject, FlutterPlugin, CLLocationManagerDe
         if consecutiveEngineFailures >= 3 {
             NSLog("flutter_geofence_plugin: giving up, dropping %d queued event(s)",
                   pendingEvents.count)
-            pendingEvents.removeAll()
+            dropPendingEvents()
             consecutiveEngineFailures = 0
             return
         }
