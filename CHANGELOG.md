@@ -1,12 +1,13 @@
 # Changelog
 
-## 2.1.2 (unreleased)
+## 2.1.2
 
 - Fix (iOS): the app asks iOS for background time (`beginBackgroundTask`) from
   the region crossing until the Dart callback completes. Without it iOS could
   suspend the app in the middle of the callback, which then resumed only at
   the next wake-up, minutes or hours later (about 2% of iOS events in
-  production, Nov-Dec 2026).
+  production, Nov-Dec 2026). Measured on an iPad (iPadOS 27.2): about 40 s
+  of work in the background instead of about 10 s. iOS does not guarantee it.
 
 ## 2.1.1
 
